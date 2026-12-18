@@ -275,12 +275,80 @@ ATTRIBUTE_NOINLINE static void _neutralS(struct ARMCore* cpu, int32_t d) {
 #define ARM_STORE_POST_BODY \
 	currentCycles += cpu->memory.activeNonseqCycles32 - cpu->memory.activeSeqCycles32;
 
+#ifdef ARM_ARM_DIRECT_DISPATCH
+// Same scheme as ARMRunThumb: the original decoder table and instruction
+// bodies become local labels of one function. Each step shifts the prefetch
+// words, advances PC and fetches the next word before the condition test,
+// exactly like ARMStep; the loop entry tests the cycle budget first.
+static const uint16_t _armConditionLut[16] = {
+	0xF0F0, // EQ [-Z--]
+	0x0F0F, // NE [-z--]
+	0xCCCC, // CS [--C-]
+	0x3333, // CC [--c-]
+	0xFF00, // MI [N---]
+	0x00FF, // PL [n---]
+	0xAAAA, // VS [---V]
+	0x5555, // VC [---v]
+	0x0C0C, // HI [-zC-]
+	0xF3F3, // LS [-Z--] || [--c-]
+	0xAA55, // GE [N--V] || [n--v]
+	0x55AA, // LT [N--v] || [n--V]
+	0x0A05, // GT [Nz-V] || [nz-v]
+	0xF5FA, // LE [-Z--] || [Nz-v] || [nz-V]
+	0xFFFF, // AL [----]
+	0x0000 // NV
+};
+
+#undef DECLARE_INSTRUCTION_ARM
+#define DECLARE_INSTRUCTION_ARM(EMITTER, NAME) &&EMITTER ## NAME
+void ARMRunARM(struct ARMCore* cpu, bool single) {
+	static void* const targets[0x1000] = {
+		DECLARE_ARM_EMITTER_BLOCK(arm)
+	};
+	uint32_t opcode;
+	if (single) {
+		goto fetch;
+	}
+next:
+	if (cpu->cycles >= cpu->nextEvent) {
+		return;
+	}
+fetch:
+	opcode = cpu->prefetch[0];
+	cpu->prefetch[0] = cpu->prefetch[1];
+	cpu->gprs[ARM_PC] += WORD_SIZE_ARM;
+	LOAD_32(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
+	if (opcode >> 28 != 0xE) {
+		unsigned flags = cpu->cpsr.flags >> 4;
+		bool conditionMet = _armConditionLut[opcode >> 28] & (1 << flags);
+		if (!conditionMet) {
+			cpu->cycles += ARM_PREFETCH_CYCLES;
+			if (single) {
+				return;
+			}
+			goto next;
+		}
+	}
+	goto *targets[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0x00F)];
+
+#define DEFINE_INSTRUCTION_ARM(NAME, BODY) \
+	arm ## NAME: { \
+		int currentCycles = ARM_PREFETCH_CYCLES; \
+		BODY; \
+		cpu->cycles += currentCycles; \
+		if (single) { \
+			return; \
+		} \
+		goto next; \
+	}
+#else
 #define DEFINE_INSTRUCTION_ARM(NAME, BODY) \
 	static void _ARMInstruction ## NAME (struct ARMCore* cpu, uint32_t opcode) { \
 		int currentCycles = ARM_PREFETCH_CYCLES; \
 		BODY; \
 		cpu->cycles += currentCycles; \
 	}
+#endif
 
 #define DEFINE_ALU_INSTRUCTION_EX_ARM(NAME, S_BODY, SHIFTER, BODY, DO_WRITE) \
 	DEFINE_INSTRUCTION_ARM(NAME, \
@@ -779,6 +847,10 @@ DEFINE_INSTRUCTION_ARM(MSRRI,
 
 DEFINE_INSTRUCTION_ARM(SWI, cpu->irqh.swi32(cpu, opcode & 0xFFFFFF))
 
+#ifdef ARM_ARM_DIRECT_DISPATCH
+}
+#else
 const ARMInstruction _armTable[0x1000] = {
 	DECLARE_ARM_EMITTER_BLOCK(_ARMInstruction)
 };
+#endif

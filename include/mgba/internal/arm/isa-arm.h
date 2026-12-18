@@ -15,7 +15,12 @@ CXX_GUARD_START
 struct ARMCore;
 
 typedef void (*ARMInstruction)(struct ARMCore*, uint32_t opcode);
+#if defined(__aarch64__) && defined(__LIBRETRO__) && defined(__GNUC__)
+#define ARM_ARM_DIRECT_DISPATCH
+void ARMRunARM(struct ARMCore* cpu, bool single);
+#else
 extern const ARMInstruction _armTable[0x1000];
+#endif
 
 CXX_GUARD_END
 
