@@ -218,12 +218,16 @@ static inline void ARMStep(struct ARMCore* cpu) {
 }
 
 static inline void ThumbStep(struct ARMCore* cpu) {
+#ifdef ARM_THUMB_DIRECT_DISPATCH
+	ARMRunThumb(cpu, true);
+#else
 	uint32_t opcode = cpu->prefetch[0];
 	cpu->prefetch[0] = cpu->prefetch[1];
 	cpu->gprs[ARM_PC] += WORD_SIZE_THUMB;
 	LOAD_16(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
 	ThumbInstruction instruction = _thumbTable[opcode >> 6];
 	instruction(cpu, opcode);
+#endif
 }
 
 void ARMRun(struct ARMCore* cpu) {
@@ -242,9 +246,13 @@ void ARMRun(struct ARMCore* cpu) {
 
 void ARMRunLoop(struct ARMCore* cpu) {
 	if (cpu->executionMode == MODE_THUMB) {
+#ifdef ARM_THUMB_DIRECT_DISPATCH
+		ARMRunThumb(cpu, false);
+#else
 		while (cpu->cycles < cpu->nextEvent) {
 			ThumbStep(cpu);
 		}
+#endif
 	} else {
 		while (cpu->cycles < cpu->nextEvent) {
 			ARMStep(cpu);

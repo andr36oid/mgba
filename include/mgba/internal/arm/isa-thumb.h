@@ -13,7 +13,12 @@ CXX_GUARD_START
 struct ARMCore;
 
 typedef void (*ThumbInstruction)(struct ARMCore*, unsigned opcode);
+#if defined(__aarch64__) && defined(__LIBRETRO__) && defined(__GNUC__)
+#define ARM_THUMB_DIRECT_DISPATCH
+void ARMRunThumb(struct ARMCore* cpu, bool single);
+#else
 extern const ThumbInstruction _thumbTable[0x400];
+#endif
 
 CXX_GUARD_END
 

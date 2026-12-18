@@ -35,6 +35,20 @@
 	cpu->cpsr.n = ARM_SIGN(D); \
 	cpu->cpsr.z = !(D);
 
+#if defined(__aarch64__) && defined(__LIBRETRO__) && defined(__GNUC__) && !defined(__BIG_ENDIAN__)
+// The W forms produce the ARM7TDMI flags, including C = no borrow.
+// Read NZCV before leaving the asm. Replace only the CPSR flags byte,
+// just like the C paths above. ADC and SBC still use their carry input.
+#define THUMB_NATIVE_S(OP, D, M, N) \
+	do { \
+		uint64_t nzcv; \
+		__asm__(OP " %w0, %w2, %w3\n\tmrs %1, nzcv" \
+		        : "=r"(D), "=r"(nzcv) : "r"((uint32_t) (M)), "r"((uint32_t) (N)) : "cc"); \
+		cpu->cpsr.flags = nzcv >> 24; \
+	} while (0)
+#define THUMB_ADDITION(D, M, N) THUMB_NATIVE_S("adds", D, M, N)
+#define THUMB_SUBTRACTION(D, M, N) THUMB_NATIVE_S("subs", D, M, N)
+#else
 #define THUMB_ADDITION(D, M, N) \
 	int n = N; \
 	int m = M; \
@@ -46,6 +60,10 @@
 	int m = M; \
 	D = M - N; \
 	THUMB_SUBTRACTION_S(m, n, D)
+#endif
+
+#define THUMB_CMP(M, N) int32_t aluOut; THUMB_SUBTRACTION(aluOut, M, N)
+#define THUMB_CMN(M, N) int32_t aluOut; THUMB_ADDITION(aluOut, M, N)
 
 #define THUMB_PREFETCH_CYCLES (1 + cpu->memory.activeSeqCycles16)
 
@@ -55,12 +73,49 @@
 #define THUMB_STORE_POST_BODY \
 	currentCycles += cpu->memory.activeNonseqCycles16 - cpu->memory.activeSeqCycles16;
 
+#ifdef ARM_THUMB_DIRECT_DISPATCH
+// Use the original decoder and instruction bodies as local labels. Keep
+// both prefetch words visible to callbacks, including open-bus reads.
+#undef DECLARE_INSTRUCTION_THUMB
+#define DECLARE_INSTRUCTION_THUMB(EMITTER, NAME) &&EMITTER ## NAME
+void ARMRunThumb(struct ARMCore* cpu, bool single) {
+	static void* const targets[0x400] = {
+		DECLARE_THUMB_EMITTER_BLOCK(thumb)
+	};
+	uint32_t opcode;
+	if (single) {
+		goto fetch;
+	}
+next:
+	if (cpu->cycles >= cpu->nextEvent) {
+		return;
+	}
+fetch:
+	opcode = cpu->prefetch[0];
+	cpu->prefetch[0] = cpu->prefetch[1];
+	cpu->gprs[ARM_PC] += WORD_SIZE_THUMB;
+	LOAD_16(cpu->prefetch[1], cpu->gprs[ARM_PC] & cpu->memory.activeMask, cpu->memory.activeRegion);
+	goto *targets[opcode >> 6];
+
+#define DEFINE_INSTRUCTION_THUMB(NAME, BODY) \
+	thumb ## NAME: { \
+		int currentCycles = THUMB_PREFETCH_CYCLES; \
+		BODY; \
+		cpu->cycles += currentCycles; \
+		if (single) { \
+			return; \
+		} \
+		goto next; \
+	}
+#else
 #define DEFINE_INSTRUCTION_THUMB(NAME, BODY) \
 	static void _ThumbInstruction ## NAME (struct ARMCore* cpu, unsigned opcode) {  \
 		int currentCycles = THUMB_PREFETCH_CYCLES; \
 		BODY; \
 		cpu->cycles += currentCycles; \
 	}
+
+#endif
 
 #define DEFINE_IMMEDIATE_5_INSTRUCTION_THUMB(NAME, BODY) \
 	DEFINE_INSTRUCTION_THUMB(NAME, \
@@ -136,7 +191,7 @@ DEFINE_DATA_FORM_2_INSTRUCTION_THUMB(SUB1, THUMB_SUBTRACTION(cpu->gprs[rd], cpu-
 		BODY;)
 
 DEFINE_DATA_FORM_3_INSTRUCTION_THUMB(ADD2, THUMB_ADDITION(cpu->gprs[rd], cpu->gprs[rd], immediate))
-DEFINE_DATA_FORM_3_INSTRUCTION_THUMB(CMP1, int aluOut = cpu->gprs[rd] - immediate; THUMB_SUBTRACTION_S(cpu->gprs[rd], immediate, aluOut))
+DEFINE_DATA_FORM_3_INSTRUCTION_THUMB(CMP1, THUMB_CMP(cpu->gprs[rd], immediate))
 DEFINE_DATA_FORM_3_INSTRUCTION_THUMB(MOV1, cpu->gprs[rd] = immediate; THUMB_NEUTRAL_S(, , cpu->gprs[rd]))
 DEFINE_DATA_FORM_3_INSTRUCTION_THUMB(SUB2, THUMB_SUBTRACTION(cpu->gprs[rd], cpu->gprs[rd], immediate))
 
@@ -229,8 +284,8 @@ DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(ROR,
 	THUMB_NEUTRAL_S( , , cpu->gprs[rd]);)
 DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(TST, int32_t aluOut = cpu->gprs[rd] & cpu->gprs[rn]; THUMB_NEUTRAL_S(cpu->gprs[rd], cpu->gprs[rn], aluOut))
 DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(NEG, THUMB_SUBTRACTION(cpu->gprs[rd], 0, cpu->gprs[rn]))
-DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(CMP2, int32_t aluOut = cpu->gprs[rd] - cpu->gprs[rn]; THUMB_SUBTRACTION_S(cpu->gprs[rd], cpu->gprs[rn], aluOut))
-DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(CMN, int32_t aluOut = cpu->gprs[rd] + cpu->gprs[rn]; THUMB_ADDITION_S(cpu->gprs[rd], cpu->gprs[rn], aluOut))
+DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(CMP2, THUMB_CMP(cpu->gprs[rd], cpu->gprs[rn]))
+DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(CMN, THUMB_CMN(cpu->gprs[rd], cpu->gprs[rn]))
 DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(ORR, cpu->gprs[rd] = cpu->gprs[rd] | cpu->gprs[rn]; THUMB_NEUTRAL_S( , , cpu->gprs[rd]))
 DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(MUL, ARM_WAIT_SMUL(cpu->gprs[rd], 0); cpu->gprs[rd] *= cpu->gprs[rn]; THUMB_NEUTRAL_S( , , cpu->gprs[rd]); currentCycles += cpu->memory.activeNonseqCycles16 - cpu->memory.activeSeqCycles16)
 DEFINE_DATA_FORM_5_INSTRUCTION_THUMB(BIC, cpu->gprs[rd] = cpu->gprs[rd] & ~cpu->gprs[rn]; THUMB_NEUTRAL_S( , , cpu->gprs[rd]))
@@ -254,7 +309,7 @@ DEFINE_INSTRUCTION_WITH_HIGH_THUMB(ADD4,
 		currentCycles += ThumbWritePC(cpu);
 	})
 
-DEFINE_INSTRUCTION_WITH_HIGH_THUMB(CMP3, int32_t aluOut = cpu->gprs[rd] - cpu->gprs[rm]; THUMB_SUBTRACTION_S(cpu->gprs[rd], cpu->gprs[rm], aluOut))
+DEFINE_INSTRUCTION_WITH_HIGH_THUMB(CMP3, THUMB_CMP(cpu->gprs[rd], cpu->gprs[rm]))
 DEFINE_INSTRUCTION_WITH_HIGH_THUMB(MOV3,
 	cpu->gprs[rd] = cpu->gprs[rm];
 	if (rd == ARM_PC) {
@@ -412,6 +467,10 @@ DEFINE_INSTRUCTION_THUMB(BX,
 
 DEFINE_INSTRUCTION_THUMB(SWI, cpu->irqh.swi16(cpu, opcode & 0xFF))
 
+#ifdef ARM_THUMB_DIRECT_DISPATCH
+}
+#else
 const ThumbInstruction _thumbTable[0x400] = {
 	DECLARE_THUMB_EMITTER_BLOCK(_ThumbInstruction)
 };
+#endif
