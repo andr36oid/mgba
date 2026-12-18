@@ -179,6 +179,7 @@ void ARMRaiseUndefined(struct ARMCore* cpu) {
 	cpu->cpsr.i = 1;
 }
 
+#ifndef ARM_ARM_DIRECT_DISPATCH
 static const uint16_t conditionLut[16] = {
 	0xF0F0, // EQ [-Z--]
 	0x0F0F, // NE [-z--]
@@ -197,8 +198,12 @@ static const uint16_t conditionLut[16] = {
 	0xFFFF, // AL [----]
 	0x0000 // NV
 };
+#endif
 
 static inline void ARMStep(struct ARMCore* cpu) {
+#ifdef ARM_ARM_DIRECT_DISPATCH
+	ARMRunARM(cpu, true);
+#else
 	uint32_t opcode = cpu->prefetch[0];
 	cpu->prefetch[0] = cpu->prefetch[1];
 	cpu->gprs[ARM_PC] += WORD_SIZE_ARM;
@@ -215,6 +220,7 @@ static inline void ARMStep(struct ARMCore* cpu) {
 	}
 	ARMInstruction instruction = _armTable[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0x00F)];
 	instruction(cpu, opcode);
+#endif
 }
 
 static inline void ThumbStep(struct ARMCore* cpu) {
@@ -254,9 +260,13 @@ void ARMRunLoop(struct ARMCore* cpu) {
 		}
 #endif
 	} else {
+#ifdef ARM_ARM_DIRECT_DISPATCH
+		ARMRunARM(cpu, false);
+#else
 		while (cpu->cycles < cpu->nextEvent) {
 			ARMStep(cpu);
 		}
+#endif
 	}
 	cpu->irqh.processEvents(cpu);
 }

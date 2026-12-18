@@ -30,7 +30,7 @@
 
 #define MODE_2_NO_MOSAIC(COORD) \
 	COORD \
-	mapData = screenBase[(localX >> 11) + (((localY >> 7) & 0x7F0) << background->size)]; \
+	mapData = screenBase[(localX >> 11) + (((localY >> 7) & 0x7F0) << bgSize)]; \
 	pixelData = charBase[(mapData << 6) + ((localY & 0x700) >> 5) + ((localX & 0x700) >> 8)];
 
 #define MODE_2_MOSAIC(COORD) \
@@ -42,9 +42,9 @@
 		}
 
 #define MODE_2_LOOP(MOSAIC, COORD, BLEND, OBJWIN) \
-	for (outX = renderer->start, pixel = &renderer->row[outX]; outX < renderer->end; ++outX, ++pixel) { \
-		x += background->dx; \
-		y += background->dy; \
+	for (outX = renderer->start, pixel = &renderer->row[outX]; outX < end; ++outX, ++pixel) { \
+		x += dx; \
+		y += dy; \
 		\
 		uint32_t current = *pixel; \
 		MOSAIC(COORD) \
@@ -80,6 +80,13 @@ void GBAVideoSoftwareRendererDrawBackgroundMode2(struct GBAVideoSoftwareRenderer
 	int sizeAdjusted = 0x8000 << background->size;
 
 	BACKGROUND_BITMAP_INIT;
+
+	// Loop invariants in locals: the row stores in the loop could alias these
+	// fields for the compiler, so it reloaded them on every pixel.
+	const int bgSize = background->size;
+	const int end = renderer->end;
+	const int32_t dx = background->dx;
+	const int32_t dy = background->dy;
 
 	uint8_t* screenBase = &((uint8_t*) renderer->d.vram)[background->screenBase];
 	uint8_t* charBase = &((uint8_t*) renderer->d.vram)[background->charBase];

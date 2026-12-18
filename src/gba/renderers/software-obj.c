@@ -375,6 +375,47 @@ int GBAVideoSoftwareRendererPreprocessSprite(struct GBAVideoSoftwareRenderer* re
 	return 1;
 }
 
+#ifdef GBA_SOFTWARE_NEON
+// The loops of GBAVideoSoftwareRendererPostprocessSprite, eight pixels at a
+// time: lanes whose sprite pixel is written, has this priority and passes the
+// object window test get the same composite as the scalar loop; all other
+// lanes keep their value. Returns the first pixel left to the scalar loop.
+static int _postprocessSpriteNEON(struct GBAVideoSoftwareRenderer* renderer, unsigned priority, uint32_t flags, int window, bool objwin) {
+	int x = renderer->start;
+	uint32_t* pixel = &renderer->row[x];
+	uint32x4_t unwritten = vdupq_n_u32(FLAG_UNWRITTEN);
+	uint32x4_t level = vdupq_n_u32(priority);
+	for (; x + 8 <= renderer->end; x += 8, pixel += 8) {
+		uint32x4_t color[2];
+		uint32x4_t write[2];
+		int i;
+		for (i = 0; i < 2; ++i) {
+			color[i] = vbicq_u32(vld1q_u32(&renderer->spriteLayer[x + 4 * i]), vdupq_n_u32(FLAG_OBJWIN));
+			write[i] = vmvnq_u32(vceqq_u32(vandq_u32(color[i], unwritten), unwritten));
+			write[i] = vandq_u32(write[i], vceqq_u32(vshrq_n_u32(color[i], OFFSET_PRIORITY), level));
+		}
+		if (!vmaxvq_u32(vorrq_u32(write[0], write[1]))) {
+			continue;
+		}
+		for (i = 0; i < 2; ++i) {
+			uint32x4_t current = vld1q_u32(pixel + 4 * i);
+			if (window < 0) {
+				write[i] = vbicq_u32(write[i], vtstq_u32(current, vdupq_n_u32(FLAG_OBJWIN)));
+			} else if (window > 0) {
+				write[i] = vandq_u32(write[i], vtstq_u32(current, vdupq_n_u32(FLAG_OBJWIN)));
+			}
+			vst1q_u32(pixel + 4 * i, _compositeNEON(renderer, vorrq_u32(color[i], vdupq_n_u32(flags)), current, write[i], true, objwin));
+		}
+	}
+	return x;
+}
+#define POSTPROCESS_SPRITE_NEON(WINDOW, OBJWIN) \
+	x = _postprocessSpriteNEON(renderer, priority, flags, WINDOW, OBJWIN); \
+	pixel = &renderer->row[x];
+#else
+#define POSTPROCESS_SPRITE_NEON(WINDOW, OBJWIN) x = renderer->start;
+#endif
+
 void GBAVideoSoftwareRendererPostprocessSprite(struct GBAVideoSoftwareRenderer* renderer, unsigned priority) {
 	int x;
 	uint32_t* pixel = &renderer->row[renderer->start];
@@ -391,7 +432,8 @@ void GBAVideoSoftwareRendererPostprocessSprite(struct GBAVideoSoftwareRenderer* 
 		}
 
 		if (objwinDisable) {
-			for (x = renderer->start; x < renderer->end; ++x, ++pixel) {
+			POSTPROCESS_SPRITE_NEON(-1, true)
+			for (; x < renderer->end; ++x, ++pixel) {
 				uint32_t color = renderer->spriteLayer[x] & ~FLAG_OBJWIN;
 				uint32_t current = *pixel;
 				if ((color & FLAG_UNWRITTEN) != FLAG_UNWRITTEN && !(current & FLAG_OBJWIN) && (color & FLAG_PRIORITY) >> OFFSET_PRIORITY == priority) {
@@ -400,7 +442,8 @@ void GBAVideoSoftwareRendererPostprocessSprite(struct GBAVideoSoftwareRenderer* 
 			}
 			return;
 		} else if (objwinOnly) {
-			for (x = renderer->start; x < renderer->end; ++x, ++pixel) {
+			POSTPROCESS_SPRITE_NEON(1, true)
+			for (; x < renderer->end; ++x, ++pixel) {
 				uint32_t color = renderer->spriteLayer[x] & ~FLAG_OBJWIN;
 				uint32_t current = *pixel;
 				if ((color & FLAG_UNWRITTEN) != FLAG_UNWRITTEN && (current & FLAG_OBJWIN) && (color & FLAG_PRIORITY) >> OFFSET_PRIORITY == priority) {
@@ -409,7 +452,8 @@ void GBAVideoSoftwareRendererPostprocessSprite(struct GBAVideoSoftwareRenderer* 
 			}
 			return;
 		} else {
-			for (x = renderer->start; x < renderer->end; ++x, ++pixel) {
+			POSTPROCESS_SPRITE_NEON(0, true)
+			for (; x < renderer->end; ++x, ++pixel) {
 				uint32_t color = renderer->spriteLayer[x] & ~FLAG_OBJWIN;
 				uint32_t current = *pixel;
 				if ((color & FLAG_UNWRITTEN) != FLAG_UNWRITTEN && (color & FLAG_PRIORITY) >> OFFSET_PRIORITY == priority) {
@@ -421,7 +465,8 @@ void GBAVideoSoftwareRendererPostprocessSprite(struct GBAVideoSoftwareRenderer* 
 	} else if (!GBAWindowControlIsObjEnable(renderer->currentWindow.packed)) {
 		return;
 	}
-	for (x = renderer->start; x < renderer->end; ++x, ++pixel) {
+	POSTPROCESS_SPRITE_NEON(0, false)
+	for (; x < renderer->end; ++x, ++pixel) {
 		uint32_t color = renderer->spriteLayer[x] & ~FLAG_OBJWIN;
 		uint32_t current = *pixel;
 		if ((color & FLAG_UNWRITTEN) != FLAG_UNWRITTEN && (color & FLAG_PRIORITY) >> OFFSET_PRIORITY == priority) {
