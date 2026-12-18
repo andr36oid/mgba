@@ -141,6 +141,47 @@
 		x = 0; \
 	}
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(COLOR_16_BIT) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+
+// Composite a complete 4bpp tile row. Use the scalar paths for partial
+// tiles, horizontal mosaic, object windows, alternate palettes and blending.
+static inline void _compositeTile4(uint32_t* pixel, uint32_t data, const mColor* bank, uint32_t flags) {
+	uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(data));
+	uint8x8_t indices = vand_u8(vzip1_u8(bytes, vshr_n_u8(bytes, 4)), vdup_n_u8(15));
+	uint8x8_t offsets = vshl_n_u8(indices, 1);
+	uint8x16_t lookup = vcombine_u8(vzip1_u8(offsets, offsets), vzip2_u8(offsets, offsets));
+	lookup = vaddq_u8(lookup, vreinterpretq_u8_u16(vdupq_n_u16(0x0100)));
+	uint8x16x2_t table = vld1q_u8_x2((const uint8_t*) bank);
+	uint16x8_t colors = vreinterpretq_u16_u8(vqtbl2q_u8(table, lookup));
+	uint16x8_t transparent = vceqzq_u16(vmovl_u8(indices));
+
+	for (int i = 0; i < 8; i += 4) {
+		uint32x4_t old = vld1q_u32(pixel + i);
+		uint32x4_t color = vorrq_u32(vdupq_n_u32(flags), vmovl_u16(i ? vget_high_u16(colors) : vget_low_u16(colors)));
+		// Match _compositeNoBlendNoObjwin, including its flag clear on ties.
+		uint32x4_t behind = vandq_u32(old, vdupq_n_u32(0x00FFFFFF | FLAG_REBLEND | FLAG_OBJWIN));
+		uint32x4_t next = vbslq_u32(vcltq_u32(color, old), color, behind);
+		uint16x4_t zero = i ? vget_high_u16(transparent) : vget_low_u16(transparent);
+		uint32x4_t keep = vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(zero)));
+		keep = vorrq_u32(keep, vceqzq_u32(vandq_u32(old, vdupq_n_u32(IS_WRITABLE(~0U)))));
+		vst1q_u32(pixel + i, vbslq_u32(keep, old, next));
+	}
+}
+
+#define MODE0_TILE_NoBlend_NO_OBJWIN \
+	if (palette == renderer->normalPalette) { \
+		_compositeTile4(pixel, tileData, &palette[paletteData], flags); \
+		pixel += 8; \
+		continue; \
+	}
+#else
+#define MODE0_TILE_NoBlend_NO_OBJWIN
+#endif
+#define MODE0_TILE_NoBlend_OBJWIN
+#define MODE0_TILE_Blend_NO_OBJWIN
+#define MODE0_TILE_Blend_OBJWIN
+
 #define DRAW_BACKGROUND_MODE_0_TILES_16(BLEND, OBJWIN) \
 	for (; tileX < tileEnd; ++tileX) { \
 		mapData = background->mapCache[(localX >> 3) & 0x3F]; \
@@ -162,6 +203,7 @@
 			tileData = ((tileData & 0xF0F0F0F0) >> 4) | ((tileData & 0x0F0F0F0F) << 4); \
 		} \
 		if (tileData) { \
+			MODE0_TILE_ ## BLEND ## _ ## OBJWIN \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 0); \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 1); \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 2); \

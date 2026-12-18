@@ -1099,6 +1099,15 @@ if(BUILD_LIBRETRO)
 			set_property(TARGET ${BINARY_NAME}_libretro APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/platform/libretro/link.T")
 		endif()
 	endif()
+	if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" AND MGBA_A35_PROFILE)
+		# NDK r27c IR profile from a separate gameplay training set.
+		set(A35_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/libretro/a35.profdata")
+		# Use project-relative PGO names for static functions, from any checkout.
+		string(REGEX MATCHALL "/" A35_SLASHES "${CMAKE_CURRENT_SOURCE_DIR}/")
+		list(LENGTH A35_SLASHES A35_DEPTH)
+		target_compile_options(${BINARY_NAME}_libretro PRIVATE "-fprofile-use=${A35_PROFILE}"
+			-mllvm "-static-func-strip-dirname-prefix=${A35_DEPTH}")
+	endif()
 	add_dependencies(${BINARY_NAME}_libretro ${BINARY_NAME}-version-info)
 	# The make-era libretro builds all used the gnu dialect (-std=gnu99) plus
 	# _GNU_SOURCE; newlib toolchains hide POSIX declarations under strict c11
