@@ -141,12 +141,10 @@
 		x = 0; \
 	}
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(COLOR_16_BIT) && !defined(__AARCH64EB__)
-#include <arm_neon.h>
-
-// Composite a complete 4bpp tile row. Use the scalar paths for partial
-// tiles, horizontal mosaic, object windows, alternate palettes and blending.
-static inline void _compositeTile4(uint32_t* pixel, uint32_t data, const mColor* bank, uint32_t flags) {
+#ifdef GBA_SOFTWARE_NEON
+// Composite a complete 4bpp tile row for the plain case: no blending, no
+// object window and the normal palette.
+static inline void _compositeTile4Plain(uint32_t* pixel, uint32_t data, const mColor* bank, uint32_t flags) {
 	uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(data));
 	uint8x8_t indices = vand_u8(vzip1_u8(bytes, vshr_n_u8(bytes, 4)), vdup_n_u8(15));
 	uint8x8_t offsets = vshl_n_u8(indices, 1);
@@ -169,18 +167,71 @@ static inline void _compositeTile4(uint32_t* pixel, uint32_t data, const mColor*
 	}
 }
 
+static inline uint16x8_t _tile4Colors(const mColor* bank, uint8x16_t lookup) {
+	uint8x16x2_t table = vld1q_u8_x2((const uint8_t*) bank);
+	return vreinterpretq_u16_u8(vqtbl2q_u8(table, lookup));
+}
+
+// Composite a complete 4bpp tile row, eight lanes at once, exactly like eight
+// BACKGROUND_DRAW_PIXEL_16 steps with COMPOSITE_16_<OBJWIN>(<BLEND>): each lane
+// picks the same palette, flags and composite branch as the scalar code.
+// Partial tiles, horizontal mosaic and 8bpp tiles keep the scalar paths.
+static inline void _compositeTile4(const struct GBAVideoSoftwareRenderer* renderer, const struct GBAVideoSoftwareBackground* background,
+                                   uint32_t* pixel, uint32_t data, const mColor* palette, const mColor* objwinPalette,
+                                   int paletteData, uint32_t flags, uint32_t objwinFlags, bool blend, bool objwin) {
+	uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(data));
+	uint8x8_t indices = vand_u8(vzip1_u8(bytes, vshr_n_u8(bytes, 4)), vdup_n_u8(15));
+	uint8x8_t offsets = vshl_n_u8(indices, 1);
+	uint8x16_t lookup = vcombine_u8(vzip1_u8(offsets, offsets), vzip2_u8(offsets, offsets));
+	lookup = vaddq_u8(lookup, vreinterpretq_u8_u16(vdupq_n_u16(0x0100)));
+	const mColor* normalPalette = renderer->normalPalette;
+	uint16x8_t colorP = _tile4Colors(&palette[paletteData], lookup);
+	uint16x8_t colorN = colorP;
+	if (palette != normalPalette) {
+		colorN = _tile4Colors(&normalPalette[paletteData], lookup);
+	}
+	uint16x8_t colorO = colorN;
+	if (objwin && objwinPalette != normalPalette) {
+		colorO = _tile4Colors(&objwinPalette[paletteData], lookup);
+	}
+	uint16x8_t opaque = vtstq_u16(vmovl_u8(indices), vmovl_u8(indices));
+	uint32x4_t enable = vdupq_n_u32(objwin && background->objwinForceEnable ? ~0U : 0);
+	uint32x4_t only = vdupq_n_u32(background->objwinOnly ? ~0U : 0);
+	int i;
+	for (i = 0; i < 2; ++i) {
+		uint32x4_t current = vld1q_u32(pixel + 4 * i);
+		uint32x4_t reblend = vceqq_u32(vandq_u32(current, vdupq_n_u32(FLAG_IS_BACKGROUND | FLAG_REBLEND)), vdupq_n_u32(FLAG_REBLEND));
+		uint32x4_t p = vmovl_u16(i ? vget_high_u16(colorP) : vget_low_u16(colorP));
+		uint32x4_t n = vmovl_u16(i ? vget_high_u16(colorN) : vget_low_u16(colorN));
+		uint32x4_t color = vorrq_u32(vbslq_u32(reblend, n, p), vdupq_n_u32(flags));
+		uint32x4_t write = vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(i ? vget_high_u16(opaque) : vget_low_u16(opaque))));
+		write = vandq_u32(write, vtstq_u32(current, vdupq_n_u32(IS_WRITABLE(~0U))));
+		if (objwin) {
+			uint32x4_t o = vmovl_u16(i ? vget_high_u16(colorO) : vget_low_u16(colorO));
+			uint32x4_t inWin = vtstq_u32(current, vdupq_n_u32(FLAG_OBJWIN));
+			color = vbslq_u32(inWin, vorrq_u32(o, vdupq_n_u32(objwinFlags)), color);
+			write = vandq_u32(write, vorrq_u32(enable, veorq_u32(inWin, only)));
+		}
+		vst1q_u32(pixel + 4 * i, _compositeNEON(renderer, color, current, write, blend, objwin));
+	}
+}
+
 #define MODE0_TILE_NoBlend_NO_OBJWIN \
 	if (palette == renderer->normalPalette) { \
-		_compositeTile4(pixel, tileData, &palette[paletteData], flags); \
-		pixel += 8; \
-		continue; \
+		_compositeTile4Plain(pixel, tileData, &palette[paletteData], flags); \
+	} else { \
+		_compositeTile4(renderer, background, pixel, tileData, palette, objwinPalette, paletteData, flags, objwinFlags, false, false); \
 	}
+#define MODE0_TILE_NoBlend_OBJWIN _compositeTile4(renderer, background, pixel, tileData, palette, objwinPalette, paletteData, flags, objwinFlags, false, true);
+#define MODE0_TILE_Blend_NO_OBJWIN _compositeTile4(renderer, background, pixel, tileData, palette, objwinPalette, paletteData, flags, objwinFlags, true, false);
+#define MODE0_TILE_Blend_OBJWIN _compositeTile4(renderer, background, pixel, tileData, palette, objwinPalette, paletteData, flags, objwinFlags, true, true);
+#define MODE0_TILE_16(BLEND, OBJWIN) \
+	MODE0_TILE_ ## BLEND ## _ ## OBJWIN \
+	pixel += 8; \
+	continue;
 #else
-#define MODE0_TILE_NoBlend_NO_OBJWIN
+#define MODE0_TILE_16(BLEND, OBJWIN)
 #endif
-#define MODE0_TILE_NoBlend_OBJWIN
-#define MODE0_TILE_Blend_NO_OBJWIN
-#define MODE0_TILE_Blend_OBJWIN
 
 #define DRAW_BACKGROUND_MODE_0_TILES_16(BLEND, OBJWIN) \
 	for (; tileX < tileEnd; ++tileX) { \
@@ -203,7 +254,7 @@ static inline void _compositeTile4(uint32_t* pixel, uint32_t data, const mColor*
 			tileData = ((tileData & 0xF0F0F0F0) >> 4) | ((tileData & 0x0F0F0F0F) << 4); \
 		} \
 		if (tileData) { \
-			MODE0_TILE_ ## BLEND ## _ ## OBJWIN \
+			MODE0_TILE_16(BLEND, OBJWIN) \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 0); \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 1); \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 2); \

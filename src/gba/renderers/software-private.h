@@ -84,6 +84,49 @@ static inline void _compositeNoBlendNoObjwin(struct GBAVideoSoftwareRenderer* re
 	*pixel = color;
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(COLOR_16_BIT) && defined(COLOR_5_6_5) && !defined(__AARCH64EB__)
+#define GBA_SOFTWARE_NEON
+#include <arm_neon.h>
+
+// mColorMix5Bit(weightA, a, weightB, b) on four RGB565 lanes. Both weights are
+// at most 0x10 (BLDALPHA writes clamp them), so every channel sum fits in 16
+// bits and the packed scalar saturation is min(sum >> 4, 31) per channel.
+static inline uint16x4_t _mix5BitNEON(uint16x4_t a, uint16_t weightA, uint16x4_t b, uint16_t weightB) {
+	uint16x4_t five = vdup_n_u16(0x1F);
+	uint16x4_t r = vmla_n_u16(vmul_n_u16(vshr_n_u16(a, 11), weightA), vshr_n_u16(b, 11), weightB);
+	uint16x4_t g = vmla_n_u16(vmul_n_u16(vand_u16(vshr_n_u16(a, 6), five), weightA), vand_u16(vshr_n_u16(b, 6), five), weightB);
+	uint16x4_t l = vmla_n_u16(vmul_n_u16(vand_u16(a, five), weightA), vand_u16(b, five), weightB);
+	r = vmin_u16(vshr_n_u16(r, 4), five);
+	g = vmin_u16(vshr_n_u16(g, 4), five);
+	l = vmin_u16(vshr_n_u16(l, 4), five);
+	return vorr_u16(vorr_u16(vshl_n_u16(r, 11), vshl_n_u16(g, 6)), l);
+}
+
+// Four lanes of _composite<BLEND><OBJWIN>(renderer, pixel, color, current):
+// lanes in write get what the scalar function stores, the others keep current.
+static inline uint32x4_t _compositeNEON(const struct GBAVideoSoftwareRenderer* renderer, uint32x4_t color, uint32x4_t current,
+                                        uint32x4_t write, bool blend, bool objwin) {
+	uint32x4_t front = vcltq_u32(color, current);
+	uint32x4_t over = color;
+	if (blend) {
+		over = vbicq_u32(over, vdupq_n_u32(FLAG_TARGET_2));
+	}
+	if (objwin) {
+		over = vorrq_u32(over, vandq_u32(current, vdupq_n_u32(FLAG_OBJWIN)));
+	}
+	uint32x4_t next = vbslq_u32(front, over, vandq_u32(current, vdupq_n_u32(0x00FFFFFF | FLAG_REBLEND | FLAG_OBJWIN)));
+	if (blend) {
+		uint32x4_t mix = vandq_u32(vtstq_u32(current, vdupq_n_u32(FLAG_TARGET_1)), vtstq_u32(color, vdupq_n_u32(FLAG_TARGET_2)));
+		mix = vandq_u32(vbicq_u32(mix, front), write);
+		if (vmaxvq_u32(mix)) {
+			uint16x4_t mixed = _mix5BitNEON(vmovn_u32(current), renderer->blda, vmovn_u32(color), renderer->bldb);
+			next = vbslq_u32(mix, vmovl_u16(mixed), next);
+		}
+	}
+	return vbslq_u32(write, next, current);
+}
+#endif
+
 #define COMPOSITE_16_OBJWIN(BLEND, IDX)  \
 	if (background->objwinForceEnable || (!(current & FLAG_OBJWIN)) == background->objwinOnly) { \
 		unsigned color; \
