@@ -1106,7 +1106,9 @@ if(BUILD_LIBRETRO)
 		string(REGEX MATCHALL "/" A35_SLASHES "${CMAKE_CURRENT_SOURCE_DIR}/")
 		list(LENGTH A35_SLASHES A35_DEPTH)
 		target_compile_options(${BINARY_NAME}_libretro PRIVATE "-fprofile-use=${A35_PROFILE}"
+			"-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/mgba"
 			-mllvm "-static-func-strip-dirname-prefix=${A35_DEPTH}")
+		target_link_options(${BINARY_NAME}_libretro PRIVATE "-Wl,--strip-all")
 	endif()
 	add_dependencies(${BINARY_NAME}_libretro ${BINARY_NAME}-version-info)
 	# The make-era libretro builds all used the gnu dialect (-std=gnu99) plus
